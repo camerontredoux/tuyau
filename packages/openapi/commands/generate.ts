@@ -25,7 +25,7 @@ export default class CodegenTypes extends BaseCommand {
   override async run() {
     const config = this.app.config.get<TuyauConfig>('tuyau')
     const tsConfigFilePath = join(fileURLToPath(this.app.appRoot), './tsconfig.json')
-    this.destination = this.destination || join(fileURLToPath(this.app.appRoot), './openapi.yaml')
+    this.destination = this.destination || join(fileURLToPath(this.app.appRoot), './openapi.json')
 
     const openApiSpec = await new OpenApiGenerator(config, metaStore, tsConfigFilePath).generate()
 

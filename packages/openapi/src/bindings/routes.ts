@@ -1,16 +1,16 @@
-import type { OpenAPIV3_1 } from 'openapi-types'
+import { OperationObject } from 'openapi3-ts/oas31'
 import type { ResourceActionNames } from '@adonisjs/core/types/http'
 import { Route, RouteResource, RouteGroup, BriskRoute } from '@adonisjs/core/http'
 
 import type { MetaStore } from '../meta_store.js'
 
 export type RouteResourceOpenApiOptions<ActionNames extends ResourceActionNames> = {
-  global?: OpenAPIV3_1.OperationObject
-  actions?: { [K in ActionNames]?: OpenAPIV3_1.OperationObject }
+  global?: OperationObject
+  actions?: { [K in ActionNames]?: OperationObject }
 }
 
 export function registerRouteMacros(metaStore: MetaStore) {
-  Route.macro('openapi', function (this: Route, detail: OpenAPIV3_1.OperationObject) {
+  Route.macro('openapi', function (this: Route, detail: OperationObject) {
     metaStore.set(this, detail)
     return this
   })
@@ -30,7 +30,7 @@ export function registerRouteMacros(metaStore: MetaStore) {
     },
   )
 
-  RouteGroup.macro('openapi', function (this: RouteGroup, detail: OpenAPIV3_1.OperationObject) {
+  RouteGroup.macro('openapi', function (this: RouteGroup, detail: OperationObject) {
     function handleAnyRouteType(route: Route | RouteGroup | RouteResource | BriskRoute) {
       if (route instanceof Route) {
         metaStore.set(route, { ...detail, ...metaStore.get(route) })

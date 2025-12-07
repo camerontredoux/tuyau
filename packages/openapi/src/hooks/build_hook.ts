@@ -9,12 +9,12 @@ const exec = util.promisify(cpExec)
 export default async function tuyauBuildHook({ logger }: Parameters<AssemblerHookHandler>[0]) {
   logger.info('generating open api file', { suffix: 'tuyau' })
 
-  if (!existsSync('./build/.adonisjs/openapi.yaml')) {
+  if (!existsSync('./build/.adonisjs/openapi.json')) {
     await mkdir('./build/.adonisjs', { recursive: true })
   }
 
   const { stderr } = await exec(
-    'node ace tuyau:generate:openapi --destination=./build/.adonisjs/openapi.yaml',
+    'node ace tuyau:generate:openapi --destination=./build/.adonisjs/openapi.json',
   )
 
   if (stderr) throw new Error(stderr)

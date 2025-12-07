@@ -1,10 +1,10 @@
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readFile } from 'node:fs/promises'
-import type { OpenAPIV3_1 } from 'openapi-types'
 import type { Router } from '@adonisjs/core/http'
 import type { TuyauConfig } from '@tuyau/core/types'
 import type { ApplicationService } from '@adonisjs/core/types'
+import { OpenAPIObject, OperationObject } from 'openapi3-ts/oas31'
 import type { ResourceActionNames } from '@adonisjs/core/types/http'
 
 import { metaStore } from '../src/meta_store.js'
@@ -88,12 +88,7 @@ declare module '@tuyau/core/types' {
       /**
        * OpenAPI documentation
        */
-      documentation?: Omit<
-        OpenAPIV3_1.Document,
-        | 'x-express-openapi-additional-middleware'
-        | 'x-express-openapi-validation-strict'
-        | 'openapi'
-      >
+      documentation?: Omit<OpenAPIObject, 'openapi'>
     }
   }
 }
@@ -103,7 +98,7 @@ declare module '@tuyau/core/types' {
  */
 declare module '@adonisjs/core/http' {
   export interface Route {
-    openapi: (detail: OpenAPIV3_1.OperationObject) => this
+    openapi: (detail: OperationObject) => this
   }
 
   export interface RouteResource<ActionNames extends ResourceActionNames = ResourceActionNames> {
@@ -111,7 +106,7 @@ declare module '@adonisjs/core/http' {
   }
 
   export interface RouteGroup {
-    openapi: (detail: OpenAPIV3_1.OperationObject) => this
+    openapi: (detail: OperationObject) => this
   }
 }
 
@@ -142,7 +137,7 @@ export default class OpenApiProvider {
 
       if (this.#cachedSpec) return this.#cachedSpec
 
-      const buildPath = this.app.makePath(config.openapi?.buildSpecPath ?? '.adonisjs/openapi.yaml')
+      const buildPath = this.app.makePath(config.openapi?.buildSpecPath ?? '.adonisjs/openapi.json')
       this.#cachedSpec = await readFile(buildPath, 'utf-8')
       return this.#cachedSpec
     })

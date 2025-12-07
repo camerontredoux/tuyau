@@ -88,7 +88,7 @@ function footprintOfType(params: {
 }): string {
   const { type, node, overrides, flags = [], callStackLevel = 0 } = params
 
-  if (callStackLevel > 10) {
+  if (callStackLevel > 20) {
     // too deep?
     return "'...'"
   }

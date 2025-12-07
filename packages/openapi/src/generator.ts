@@ -1,12 +1,22 @@
 import { defu } from 'defu'
+import { Node } from 'ts-morph'
 import type tsMorph from 'ts-morph'
-import YAML from 'json-to-pretty-yaml'
-import type { OpenAPIV3_1 } from 'openapi-types'
 import type { TuyauConfig } from '@tuyau/core/types'
+import {
+  OpenAPIObject,
+  ParameterObject,
+  RequestBodyObject,
+  ResponseObject,
+  SchemaObject,
+  SchemaObjectType,
+} from 'openapi3-ts/oas31'
 
-import { objectMap, uniqBy } from './utils.js'
 import { typeFootprint } from './footprint.js'
 import type { MetaStore } from './meta_store.js'
+
+const $methods = ['$get', '$head', '$post', '$put', '$patch', '$delete'] as const
+
+type Methods = (typeof $methods)[number]
 
 export class OpenApiGenerator {
   constructor(
@@ -15,25 +25,18 @@ export class OpenApiGenerator {
     private tsConfigFilePath: string,
   ) {}
 
-  #typeToOpenApiType(type: tsMorph.Type<tsMorph.ts.Type>, mode: 'request' | 'response') {
+  /**
+   * Get the OpenAPI type string for a primitive type
+   */
+  #typeToString(type: tsMorph.Type<tsMorph.ts.Type>): string {
     if (type.getText() === 'true' || type.getText() === 'false') return 'boolean'
-
     if (type.isString()) return 'string'
     if (type.isNumber()) return 'number'
     if (type.isBoolean()) return 'boolean'
     if (type.isLiteral()) return 'string'
     if (type.isBooleanLiteral()) return 'boolean'
-
-    if (type.isArray()) {
-      return {
-        type: 'array',
-        items: {
-          type: 'object',
-          properties: this.#typeToOpenApiSchema({ type: type.getArrayElementTypeOrThrow(), mode }),
-        },
-      }
-    }
-
+    if (type.isNull()) return 'null'
+    if (type.isArray()) return 'array'
     return 'object'
   }
 
@@ -54,192 +57,398 @@ export class OpenApiGenerator {
   }
 
   /**
-   * Convert a `request` or `response` type to openapi properties
+   * Convert a type to a complete OpenAPI schema object
    */
-  #typeToOpenApiSchema(options: {
-    type: tsMorph.Type<tsMorph.ts.Type>
-    mode: 'request' | 'response'
-    addRequiredKey?: boolean
-  }) {
-    const { type, mode, addRequiredKey = true } = options
-    const properties: Record<string, any> = {}
+  #typeToSchemaObject(
+    type: tsMorph.Type<tsMorph.ts.Type>,
+    mode: 'request' | 'response',
+  ): SchemaObject {
+    if (type.isArray()) {
+      const elementType = type.getArrayElementTypeOrThrow()
+      return {
+        type: 'array',
+        items: this.#typeToSchemaObject(elementType, mode),
+      }
+    }
+
+    if (type.isUnion()) {
+      const unionTypes = type.getUnionTypes()
+
+      const nonNullableTypes = unionTypes.filter((t) => !t.isNull() && !t.isUndefined())
+
+      const isNullable = unionTypes.some((t) => t.isNull())
+
+      if (nonNullableTypes.every(this.#isPrimitive)) {
+        const uniqueTypes = [...new Set(nonNullableTypes.map((t) => this.#typeToString(t)))]
+
+        const schema: SchemaObject =
+          uniqueTypes.length === 1
+            ? { type: uniqueTypes[0] as SchemaObjectType }
+            : { type: uniqueTypes as SchemaObjectType[] }
+
+        if (isNullable) {
+          return { oneOf: [schema, { type: 'null' }] }
+        }
+
+        return schema
+      }
+
+      if (nonNullableTypes.length === 1) {
+        const schema = this.#typeToSchemaObject(nonNullableTypes[0], mode)
+
+        if (isNullable) {
+          return { oneOf: [schema, { type: 'null' }] }
+        }
+
+        return schema
+      }
+
+      const schemas = nonNullableTypes.map((t) => this.#typeToSchemaObject(t, mode))
+
+      if (isNullable) {
+        schemas.push({ type: 'null' })
+      }
+
+      return { oneOf: schemas }
+    }
+
+    if (this.#isPrimitive(type)) {
+      return { type: this.#typeToString(type) as SchemaObjectType }
+    }
+
+    const properties = this.#getTypesProperties(type, mode)
+    const required = this.#getRequiredProperties(type)
+    return {
+      type: 'object',
+      properties,
+      ...(required.length && mode === 'request' && { required }),
+    }
+  }
+
+  /**
+   * Convert an object type to OpenAPI properties
+   */
+  #getTypesProperties(
+    type: tsMorph.Type<tsMorph.ts.Type>,
+    mode: 'request' | 'response',
+  ): Record<string, SchemaObject> {
+    const properties: Record<string, SchemaObject> = {}
 
     for (const prop of type.getProperties()) {
       const propName = prop.getName()
-      const type = prop.getValueDeclaration()?.getType()
-      if (!type) continue
+      const propSignature = prop.getValueDeclaration()
 
-      /**
-       * Array
-       */
-      if (type.isArray()) {
-        properties[propName] = {
-          type: 'array',
-          items: {
-            type: this.#typeToOpenApiType(type.getArrayElementTypeOrThrow(), mode),
-            properties: this.#typeToOpenApiSchema({
-              ...options,
-              type: type.getArrayElementTypeOrThrow(),
-            }),
-          },
-        }
-        continue
-      }
+      if (!Node.isPropertySignature(propSignature)) continue
 
-      /**
-       * Union of primitives
-       */
-      const isUnionOfPrimitives =
-        type.isUnion() && type.getUnionTypes().every(this.#isPrimitive.bind(this))
+      const propType = propSignature.getType()
 
-      if (isUnionOfPrimitives) {
-        const possiblesTypes = type
-          .getUnionTypes()
-          .filter((t) => {
-            if (mode === 'request') return !t.isUndefined() && !t.isNull()
-            return true
-          })
-          .map((t) => ({ type: this.#typeToOpenApiType(t, mode) }))
-
-        properties[propName] = {
-          ...(addRequiredKey ? { required: !type.isUndefined() && !type.isNull() } : {}),
-          oneOf: uniqBy(possiblesTypes, (t) => t.type),
-        }
-        continue
-      }
-
-      /**
-       * Primitive
-       */
-      const isPrimitive = this.#isPrimitive(type)
-      if (isPrimitive) {
-        properties[propName] = {
-          ...(addRequiredKey ? { required: !type.isUndefined() && !type.isNull() } : {}),
-          type: type.isLiteral() ? 'string' : type.getText(),
-        }
-        continue
-      }
-
-      /**
-       * Finally, if the type is an object, then recursively
-       * generate the properties for it
-       */
-      properties[propName] = {
-        type: 'object',
-        properties: this.#typeToOpenApiSchema({ type, mode, addRequiredKey }),
-      }
+      properties[propName] = this.#typeToSchemaObject(propType, mode)
     }
 
     return properties
   }
 
-  #requestToOpenApi(method: string, request: any) {
-    /**
-     * When method is `get` `head` or `delete`, we need to define the request as
-     * query parameters
-     */
-    if (method === 'get' || method === 'head' || method === 'delete') {
-      return {
-        parameters: Object.entries(request).map(([name, type]: any) => {
-          return {
-            name,
-            in: 'query',
-            schema: { type: 'object', ...type },
-          }
-        }),
+  /**
+   * Get required property names from an object type
+   */
+  #getRequiredProperties(type: tsMorph.Type<tsMorph.ts.Type>): string[] {
+    const required: string[] = []
+
+    for (const prop of type.getProperties()) {
+      const propSignature = prop.getValueDeclaration()
+
+      if (!Node.isPropertySignature(propSignature)) continue
+
+      if (!prop.isOptional()) {
+        required.push(prop.getName())
       }
     }
 
-    /**
-     * Otherwise, define the request as a request body
-     */
+    return required
+  }
+
+  #openApiSchemaObject(options: {
+    type: tsMorph.Type<tsMorph.ts.Type>
+    mode: 'request' | 'response'
+  }): SchemaObject {
+    const { type, mode } = options
+
+    if (type.isObject() && !type.isArray()) {
+      const properties = this.#getTypesProperties(type, mode)
+      const required = this.#getRequiredProperties(type)
+
+      return {
+        type: 'object',
+        properties,
+        ...(required.length && mode === 'request' && { required }),
+      }
+    }
+
+    return this.#typeToSchemaObject(type, mode)
+  }
+
+  /**
+   * Simply wraps a schema object in a request body object
+   */
+  #schemaObjectToRequestBody(request: SchemaObject): RequestBodyObject | undefined {
+    if (!request.properties || Object.keys(request.properties).length === 0) {
+      return undefined
+    }
+
     return {
-      requestBody: {
-        content: {
-          'application/json': {
-            schema: {
-              type: 'object',
-              properties: objectMap(request, (key, value: any) => {
-                const { required, ...type } = value
-                return [key, { ...type }]
-              }),
-              required: Object.entries(request)
-                .filter(([, type]: any) => type.required)
-                .map(([name]) => name),
-            },
-          },
+      content: {
+        'application/json': {
+          schema: request,
         },
       },
     }
   }
 
-  #generateEndpointSpec(options: {
-    path: string
-    method: 'get' | 'head' | 'post' | 'put' | 'patch' | 'delete'
-    type: tsMorph.Type<tsMorph.ts.ObjectType>
-  }) {
-    const method = options.method
-    if (method === 'head') return
+  /**
+   * Converts a schema object to request query parameters
+   *
+   * For example, a schema like:
+   * ```
+   * {
+   *   type: 'object',
+   *   properties: {
+   *     search: { type: 'string' },
+   *     limit: { type: 'number' }
+   *   },
+   *   required: ['search']
+   * }
+   * ```
+   *
+   * Will be converted to:
+   * ```
+   * [
+   *   { name: 'search', in: 'query', required: true, schema: { type: 'string' } },
+   *   { name: 'limit', in: 'query', required: false, schema: { type: 'number' } }
+   * ]
+   * ```
+   */
+  #schemaObjectToQueryParameters(request: SchemaObject): ParameterObject[] {
+    if (!request.properties) {
+      return []
+    }
 
-    const methodSymbol = options.type.getProperty(`$${method}`)
-    if (!methodSymbol) return
+    /**
+     * VineJS validates route (path) params inside a `params` property, so we need to
+     * destructure that and get the query param properties. Path params are already handled.
+     */
+    const { params, ...rest } = request.properties
+    return Object.entries(rest).map(([name, schema]) => ({
+      name,
+      in: 'query',
+      required: request.required?.includes(name) ?? false,
+      schema,
+    }))
+  }
 
-    const methodType = methodSymbol.getValueDeclaration()?.getType()
-    const requestType = methodType?.getProperty('request')
-    const responseType = methodType?.getProperty('response')
-
-    const requestDefinition = requestType?.getValueDeclarationOrThrow().getType()
-    const responseDefinition = responseType?.getValueDeclarationOrThrow().getType()
-
-    const request = this.#typeToOpenApiSchema({ type: requestDefinition!, mode: 'request' })
-    const responses = this.#typeToOpenApiSchema({
-      type: responseDefinition!,
-      mode: 'response',
-      addRequiredKey: false,
-    })
-
-    const { openApiPath, openApiParameters } = this.#pathToOpenApiPathAndParameters(options.path)
-
-    const parameters = defu(
-      { parameters: openApiParameters },
-      this.#requestToOpenApi(method, request),
-    )
-
-    return {
-      method,
-      path: openApiPath,
-      spec: defu(this.metaStore.getComputed({ method, path: options.path }), {
-        ...parameters,
-        responses: objectMap(responses, (status, schema) => {
-          return [
-            status,
-            {
-              description: status === '200' ? 'Successful response' : 'Error response',
-              content: { 'application/json': { schema } },
-            },
-          ]
-        }),
-      }),
+  /**
+   * Convert status code to a default response description
+   */
+  #statusToResponseDescription(status: string) {
+    const statusCode = Number.parseInt(status, 10)
+    if (Number.isNaN(statusCode)) {
+      return 'Error Response'
+    }
+    switch (statusCode) {
+      case 200:
+        return 'OK'
+      case 201:
+        return 'Created'
+      case 204:
+        return 'No Content'
+      case 400:
+        return 'Bad Request'
+      case 401:
+        return 'Unauthorized'
+      case 403:
+        return 'Forbidden'
+      case 404:
+        return 'Not Found'
+      case 422:
+        return 'Unprocessable Entity'
+      default:
+        return 'Unknown Response'
     }
   }
 
   /**
-   * Given a path like `/users/:id`, it returns :
+   * Extract the OpenAPI schema object for a request or response from the footprint.
+   *
+   * For a footprint like:
+   * ```
+   * {
+   *   request: {
+   *     name: string;
+   *     age?: number;
+   *   }
+   * }
+   * ```
+   * This method will return:
+   * ```
+   * {
+   *   type: 'object',
+   *   properties: {
+   *     name: { type: 'string' },
+   *     age: { type: 'number' }
+   *   },
+   *   required: ['name']
+   * }
+   * ```
+   */
+  #getSchemaObjectFor(mode: 'request' | 'response', symbol: tsMorph.Type<tsMorph.ts.Type>) {
+    const type = symbol.getPropertyOrThrow(mode).getValueDeclarationOrThrow().getType()
+
+    const schemaObject = this.#openApiSchemaObject({
+      type,
+      mode,
+    })
+
+    return schemaObject
+  }
+
+  #generateRequestBody(
+    options: {
+      method: Methods
+      methodType: tsMorph.Type<tsMorph.ts.Type>
+    },
+    openApiParameters: ParameterObject[],
+  ) {
+    const request = this.#getSchemaObjectFor('request', options.methodType)
+
+    const methods: Methods[] = ['$post', '$put', '$patch']
+    const spec: { parameters?: ParameterObject[]; requestBody?: RequestBodyObject } = {}
+
+    if (methods.includes(options.method)) {
+      spec.requestBody = this.#schemaObjectToRequestBody(request)
+      if (openApiParameters.length) {
+        spec.parameters = openApiParameters
+      }
+      return spec
+    }
+
+    const queryParameters = this.#schemaObjectToQueryParameters(request)
+    spec.parameters = [...openApiParameters, ...queryParameters]
+    return spec
+  }
+
+  /**
+   * Generate the responses object for the OpenAPI spec
+   *
+   * Given a footprint like:
+   * ```
+   * {
+   *   response: {
+   *     200: {
+   *       name: string;
+   *       age?: number;
+   *     };
+   *     404: {
+   *       message: string;
+   *     };
+   *   }
+   * }
+   * ```
+   * This method will return:
+   * ```
+   * {
+   *   responses: {
+   *     '200': {
+   *       description: 'Successful Response',
+   *       content: {
+   *         'application/json': {
+   *           schema: {
+   *             type: 'object',
+   *             properties: {
+   *               name: { type: 'string' },
+   *               age: { type: 'number' }
+   *             }
+   *           }
+   *         }
+   *       }
+   *     },
+   *     '404': {
+   *       description: 'Error Response',
+   *       content: {
+   *         'application/json': {
+   *           schema: {
+   *             type: 'object',
+   *             properties: {
+   *               message: { type: 'string' }
+   *             }
+   *           }
+   *         }
+   *       }
+   *     }
+   *   }
+   * }
+   * ```
+   */
+  #generateResponses(methodType: tsMorph.Type<tsMorph.ts.Type>) {
+    const response = this.#getSchemaObjectFor('response', methodType)
+
+    const responses: Record<string, ResponseObject> = {}
+    if (response.properties) {
+      for (const [status, schema] of Object.entries(response.properties)) {
+        const { required, ...rest } = schema as SchemaObject
+        responses[status] = {
+          description: this.#statusToResponseDescription(status),
+          content: { 'application/json': { schema: rest } },
+        }
+      }
+    } else {
+      responses['200'] = {
+        description: 'Successful Response',
+        content: { 'application/json': { schema: response } },
+      }
+    }
+
+    return { responses }
+  }
+
+  /**
+   * Given a path like `/users/:id`, it returns:
    * - openApiPath: `/users/{id}`
-   * - and parameters to be passed to the openapi spec
+   * - and parameters to be passed to the OpenAPI spec
    */
   #pathToOpenApiPathAndParameters(path: string) {
     const parameters = path.match(/:(\w+)/g) || []
     const openApiPath = path.replace(/:(\w+)/g, '{$1}')
 
-    const openApiParameters = parameters.map((param) => ({
+    const openApiParameters: ParameterObject[] = parameters.map((param) => ({
       name: param.replace(':', ''),
       in: 'path',
       required: true,
       schema: { type: 'string' },
     }))
 
-    return { openApiPath, parameters, openApiParameters }
+    return { openApiPath, openApiParameters }
+  }
+
+  #generateEndpointSpec(options: {
+    path: string
+    method: Methods
+    methodType: tsMorph.Type<tsMorph.ts.Type>
+  }) {
+    const { path, methodType } = options
+    const { openApiPath, openApiParameters } = this.#pathToOpenApiPathAndParameters(path)
+
+    const defaultSpec = {
+      ...this.#generateRequestBody(options, openApiParameters),
+      ...this.#generateResponses(methodType),
+    }
+
+    const method = options.method.replace('$', '')
+    const computedSpec = this.metaStore.getComputed({ method, path })
+
+    return {
+      method,
+      path: openApiPath,
+      spec: defu(computedSpec, defaultSpec),
+    }
   }
 
   /**
@@ -261,37 +470,42 @@ export class OpenApiGenerator {
   }
 
   #generateApiDoc(options: {
-    prefix?: string
+    endpointPrefix?: string
     definition: tsMorph.InterfaceDeclaration
-    openApiDoc: OpenAPIV3_1.Document
+    openApiDoc: OpenAPIObject
   }) {
-    const { prefix = '', definition, openApiDoc } = options
-    const methods = ['$get', '$head', '$post', '$put', '$patch', '$delete'] as const
+    const { endpointPrefix = '', definition, openApiDoc } = options
 
-    /**
-     * Loop over all properties and look for endpoints definitions
-     */
+    // Loop over all properties of footprint and look for endpoints definitions
     for (const prop of definition.getProperties()) {
-      const type = prop.getType()
-      const properties = type.getProperties()
-      const name = prop.getName().replace(/'/g, '')
+      const endpointName = prop.getName().replace(/'/g, '')
+      const path = `${endpointPrefix}/${endpointName}`
+
+      const propType = prop.getType()
+      // Properties are $url and ${method} if it's endpoint, else it's nested
+      const properties = propType.getProperties()
 
       /**
        * If the property is an endpoint definition, then check for
        * every method existence and generate the openapi spec for it
        */
-      const isEndpoint = type.isObject() && properties.some((p) => p.getName() === '$url')
+      const isEndpoint = propType.isObject() && properties.some((p) => p.getName() === '$url')
       if (isEndpoint) {
-        for (const method of methods) {
-          if (this.#isPathExcluded(`${prefix}/${name}`)) continue
+        for (const method of $methods) {
+          if (this.#isPathExcluded(path)) continue
+          if (method === '$head') continue
+
+          const methodSymbol = propType.getProperty(method)
+          if (!methodSymbol) continue
+
+          const methodSignature = methodSymbol.getValueDeclaration()
+          if (!Node.isPropertySignature(methodSignature)) continue
 
           const doc = this.#generateEndpointSpec({
-            path: `${prefix}/${name}`,
-            method: method.replace('$', '') as any,
-            type,
+            path,
+            method,
+            methodType: methodSignature.getType(),
           })
-
-          if (!doc) continue
 
           openApiDoc.paths = openApiDoc.paths || {}
           openApiDoc.paths[doc.path] = openApiDoc.paths[doc.path] || {}
@@ -300,17 +514,14 @@ export class OpenApiGenerator {
         }
       }
 
-      /**
-       * If the property has nested elements, then recursively
-       * generate the openapi spec for it
-       */
-      const hasNestedElements = properties.some(
-        (p) => p.getName() !== '$url' && !methods.includes(p.getName() as any),
-      )
-      if (hasNestedElements && !methods.includes(name as any)) {
+      // Recursively generate spec for nested properties of footprint
+      const hasNestedElements = properties.some((p) => p.getName() !== '$url')
+      if (hasNestedElements && !$methods.includes(endpointName as any)) {
         this.#generateApiDoc({
-          definition: type.getSymbolOrThrow().getDeclarations()[0] as tsMorph.InterfaceDeclaration,
-          prefix: `${prefix}/${name}`,
+          definition: propType
+            .getSymbolOrThrow()
+            .getDeclarations()[0] as tsMorph.InterfaceDeclaration,
+          endpointPrefix: path,
           openApiDoc,
         })
       }
@@ -338,15 +549,18 @@ export class OpenApiGenerator {
 
     const definition = footprintFile.getInterfaceOrThrow('ApiDefinition')
 
-    const openApiDoc: OpenAPIV3_1.Document = defu(this.config.openapi?.documentation, {
+    const openApiDoc: OpenAPIObject = defu(this.config.openapi?.documentation, {
       openapi: '3.1.0',
-      info: { title: 'AdonisJS API', version: '1.0.0' },
+      info: {
+        title: 'API Documentation',
+        version: '1.0.0',
+      },
       servers: [{ url: 'http://localhost:3333' }],
       paths: {},
     })
 
     this.#generateApiDoc({ definition, openApiDoc })
 
-    return YAML.stringify(openApiDoc)
+    return JSON.stringify(openApiDoc, null, 2)
   }
 }

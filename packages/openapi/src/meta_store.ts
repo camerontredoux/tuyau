@@ -1,10 +1,11 @@
 import type { Route } from '@adonisjs/core/http'
+import { SchemaObject } from 'openapi3-ts/oas31'
 
 export class MetaStore {
-  #store = new Map<Route, any>()
-  #computedStore = new Map<string, any>()
+  #store = new Map<Route, SchemaObject>()
+  #computedStore = new Map<string, SchemaObject>()
 
-  set(key: Route, value: any) {
+  set(key: Route, value: SchemaObject) {
     this.#store.set(key, value)
   }
 
